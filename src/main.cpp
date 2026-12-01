@@ -13,12 +13,15 @@
  *   ,  и  /   — предыдущий / следующий строй
  *   1 .. 6    — зафиксировать струну (6 = самая толстая, 1 = самая тонкая);
  *               повторное нажатие или 0 — вернуть автоопределение
+ *   [  и  ]   — усиление микрофона (меньше / больше)
+ *   ;  и  .   — порог срабатывания (выше / ниже)
  *   -  и  =   — понизить / повысить эталон A4 (415..466 Гц)
  *   r         — сбросить A4 = 440 Гц
- *   ;  и  .   — порог чувствительности микрофона (выше / ниже)
+ *   o         — повернуть изображение (запоминается после выключения)
  */
 
 #include <Arduino.h>
+#include <Preferences.h>
 #include <M5Cardputer.h>
 #include <math.h>
 
@@ -29,6 +32,10 @@ static const int  TAU_MAX  = 288;                  // ~55 Гц минимум
 static const int  TAU_MIN  = 11;                   // ~1450 Гц максимум
 static const int  REC_LEN  = W + TAU_MAX + 64;     // длина записи
 static const float YIN_THRESHOLD = 0.15f;
+
+// Размер интерфейса (рисуется в спрайт и затем поворачивается под экран)
+static const int UI_W = 240;
+static const int UI_H = 135;
 
 static int16_t recBuf[REC_LEN];
 
@@ -55,7 +62,8 @@ static const int NUM_TUNINGS = sizeof(TUNINGS) / sizeof(TUNINGS[0]);
 
 // ---------------- Состояние ----------------
 static float   refA4      = 440.0f;
-static float   rmsThresh  = 120.0f;   // порог сигнала (в единицах int16)
+static float   rmsThresh  = 60.0f;    // порог сигнала (в единицах int16, после усиления)
+static float   micGain    = 2.0f;     // программное усиление поверх аппаратного
 static float   curRms     = 0.0f;
 
 static int     tuningIdx    = 1;      // по умолчанию Standard
@@ -70,6 +78,45 @@ static uint32_t lastSignalMs = 0;
 static const uint32_t HOLD_MS = 700;
 
 M5Canvas canvas(&M5Cardputer.Display);
+Preferences prefs;
+
+// ---------------- Ориентация экрана ----------------
+struct ViewState { uint8_t rot; int16_t angle; };
+static ViewState views[8];
+static int numViews = 0;
+static int viewIdx  = 0;
+
+// Собираем все варианты: аппаратные повороты 0..3, а если экран при этом
+// "портретный" — дополнительно программный поворот содержимого на 90/270.
+static void buildViews() {
+  numViews = 0;
+  for (int r = 0; r < 4; r++) {
+    M5Cardputer.Display.setRotation(r);
+    if (M5Cardputer.Display.width() >= M5Cardputer.Display.height()) {
+      views[numViews++] = { (uint8_t)r, 0 };
+    } else {
+      views[numViews++] = { (uint8_t)r, 90 };
+      views[numViews++] = { (uint8_t)r, 270 };
+    }
+  }
+}
+
+static void applyView(int i, bool save) {
+  viewIdx = ((i % numViews) + numViews) % numViews;
+  M5Cardputer.Display.setRotation(views[viewIdx].rot);
+  M5Cardputer.Display.fillScreen(TFT_BLACK);
+  if (save) prefs.putUChar("view", (uint8_t)viewIdx);
+}
+
+static void present() {
+  if (views[viewIdx].angle == 0) {
+    canvas.pushSprite(0, 0);
+  } else {
+    canvas.pushRotateZoom(M5Cardputer.Display.width() / 2.0f,
+                          M5Cardputer.Display.height() / 2.0f,
+                          (float)views[viewIdx].angle, 1.0f, 1.0f);
+  }
+}
 
 static const char* NOTE_NAMES[12] = {
   "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
@@ -117,7 +164,7 @@ float detectPitchYIN(const int16_t* x) {
     for (int tau = TAU_MIN; tau < TAU_MAX - 1; tau++) {
       if (d[tau] < best) { best = d[tau]; bestTau = tau; }
     }
-    if (bestTau < 0 || best > 0.30f) return 0.0f;
+    if (bestTau < 0 || best > 0.35f) return 0.0f;
     tauEst = bestTau;
   }
 
@@ -141,14 +188,14 @@ bool captureAudio() {
     if (millis() - t0 > 500) return false;
   }
 
-  // убираем постоянную составляющую и считаем RMS
+  // убираем постоянную составляющую, применяем усиление и считаем RMS
   int64_t sum = 0;
   for (int i = 0; i < REC_LEN; i++) sum += recBuf[i];
   int32_t mean = (int32_t)(sum / REC_LEN);
 
   double sq = 0.0;
   for (int i = 0; i < REC_LEN; i++) {
-    int32_t v = (int32_t)recBuf[i] - mean;
+    int32_t v = (int32_t)(((int32_t)recBuf[i] - mean) * micGain);
     if (v > 32767) v = 32767;
     if (v < -32768) v = -32768;
     recBuf[i] = (int16_t)v;
@@ -167,7 +214,7 @@ uint16_t centsColor(float c) {
 }
 
 void draw(bool hasNote) {
-  const int Wd = 240, Hd = 135;
+  const int Wd = UI_W, Hd = UI_H;
   const Tuning& T = TUNINGS[tuningIdx];
   const bool chroma = (tuningIdx == 0);
   char buf[40];
@@ -285,7 +332,7 @@ void draw(bool hasNote) {
     canvas.setTextSize(1);
     canvas.setTextColor(TFT_DARKGREY, TFT_BLACK);
     canvas.setTextDatum(top_center);
-    canvas.drawString("</> tuning   -/= A4", cx, 104);
+    canvas.drawString("</> tuning  [ ] gain  o rotate", cx, 104);
   }
 
   // ---- нижняя строка: уровень сигнала и статус ----
@@ -302,15 +349,15 @@ void draw(bool hasNote) {
   canvas.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
   canvas.setTextDatum(top_right);
   if (!chroma && lockedString >= 0) {
-    snprintf(buf, sizeof(buf), "A4=%.0f  LOCK %d", refA4, 6 - lockedString);
+    snprintf(buf, sizeof(buf), "G%.1f A4=%.0f LOCK %d", micGain, refA4, 6 - lockedString);
   } else if (!chroma) {
-    snprintf(buf, sizeof(buf), "A4=%.0f  AUTO", refA4);
+    snprintf(buf, sizeof(buf), "G%.1f A4=%.0f AUTO", micGain, refA4);
   } else {
-    snprintf(buf, sizeof(buf), "A4=%.0f", refA4);
+    snprintf(buf, sizeof(buf), "G%.1f A4=%.0f", micGain, refA4);
   }
   canvas.drawString(buf, Wd - 4, Hd - 10);
 
-  canvas.pushSprite(0, 0);
+  present();
 }
 
 // ---------------- Смена строя ----------------
@@ -337,8 +384,15 @@ void handleKeys() {
       case '=': refA4 += 1.0f; if (refA4 > 466.0f) refA4 = 466.0f; break;
       case 'r': case 'R': refA4 = 440.0f; break;
 
+      case '[': micGain /= 1.5f; if (micGain < 0.5f)  micGain = 0.5f;  break;
+      case ']': micGain *= 1.5f; if (micGain > 40.0f) micGain = 40.0f; break;
+
       case ';': rmsThresh *= 1.25f; if (rmsThresh > 4000.0f) rmsThresh = 4000.0f; break;
-      case '.': rmsThresh /= 1.25f; if (rmsThresh < 20.0f) rmsThresh = 20.0f; break;
+      case '.': rmsThresh /= 1.25f; if (rmsThresh < 10.0f)   rmsThresh = 10.0f;   break;
+
+      case 'o': case 'O':
+        applyView(viewIdx + 1, true);
+        break;
 
       case '0': case 'a': case 'A':
         lockedString = -1;
@@ -346,7 +400,7 @@ void handleKeys() {
 
       case '1': case '2': case '3': case '4': case '5': case '6':
         if (tuningIdx != 0) {
-          int idx = 6 - (c - '0');          // строка 6 -> индекс 0
+          int idx = 6 - (c - '0');          // струна 6 -> индекс 0
           lockedString = (lockedString == idx) ? -1 : idx;
         }
         break;
@@ -359,23 +413,29 @@ void setup() {
   auto cfg = M5.config();
   M5Cardputer.begin(cfg, true);          // true — включить клавиатуру
 
-  M5Cardputer.Display.setRotation(1);
-  M5Cardputer.Display.fillScreen(TFT_BLACK);
+  prefs.begin("tuner", false);
+
   canvas.setColorDepth(16);
-  canvas.createSprite(M5Cardputer.Display.width(), M5Cardputer.Display.height());
+  canvas.createSprite(UI_W, UI_H);
+
+  buildViews();
+  int saved = prefs.getUChar("view", 0);
+  if (saved >= numViews) saved = 0;
+  applyView(saved, false);
 
   // микрофон и динамик используют общую шину I2S — динамик выключаем
   M5Cardputer.Speaker.end();
   auto micCfg = M5Cardputer.Mic.config();
-  micCfg.sample_rate = SAMPLE_RATE;
+  micCfg.sample_rate   = SAMPLE_RATE;
+  micCfg.magnification = 48;             // аппаратное усиление (по умолчанию 16)
   M5Cardputer.Mic.config(micCfg);
   if (!M5Cardputer.Mic.begin()) {
     canvas.fillSprite(TFT_BLACK);
     canvas.setTextColor(TFT_RED, TFT_BLACK);
     canvas.setTextDatum(middle_center);
     canvas.setFont(&fonts::Font2);
-    canvas.drawString("Microphone init failed", 120, 67);
-    canvas.pushSprite(0, 0);
+    canvas.drawString("Microphone init failed", UI_W / 2, UI_H / 2);
+    present();
     while (true) delay(1000);
   }
 }
